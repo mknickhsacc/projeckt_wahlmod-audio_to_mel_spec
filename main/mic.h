@@ -5,10 +5,13 @@
 #ifndef BLINK_MIC_H
 #define BLINK_MIC_H
 
+#include <stdatomic.h>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 #include <stdint.h>
+#include <driver/i2s_types.h>
 
 #include <hal/i2s_types.h>
 
@@ -23,13 +26,34 @@
 //This is the size of the temp audio buf, this buf is used to receive data from i2s and then write it to the "real" buf
 //This is needed because the i2s channel sends data for two channels (left and reight) and only one of the is valid
 //Meaning we've to copy 3Bytes/1Sample (when 24Bit sample size) and that skip the next 3Bytes/1Sample
+//So sample rate * sample size * 2 channel = 1s of audio
 #define M_TMP_BUF_SIZE (M_SAMPLE_RATE * M_SAMPLE_SIZE * 2)
 
+typedef struct {
+    uint8_t* aud_buf;
+    atomic_size_t aud_buf_size;
+    //I2S connection to the mic
+    i2s_chan_handle_t chan;
+    TaskHandle_t i2s_task;
+    //i2s_read_task signals that it has stopped recording and is currently sleeping
+    atomic_bool i2s_task_currently_resting;
+    //i2s_read_task is currently recording audio
+    atomic_bool i2s_task_currently_recording;
+} mic_t;
 
-extern uint8_t* aud_buf[];
-extern uint8_t current_aud_buf;
-extern TaskHandle_t i2s_task;
+/**
+ * When mic_stop_recording is called this returns the recorded audio buf + its size
+ */
+typedef struct {
+    ///is allways a ptr to mic_t.aud_buf
+    uint8_t* aud_buf;
+    size_t aud_buf_size;
+} aud_buf_info_t;
 
-void i2s_init(void (*audio_buffer_ready)(void*));
+mic_t* mic_init();
+
+bool mic_start_recording(mic_t*);
+
+aud_buf_info_t mic_stop_recording(mic_t*);
 
 #endif //BLINK_MIC_H

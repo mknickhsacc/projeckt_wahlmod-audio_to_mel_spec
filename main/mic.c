@@ -9,63 +9,33 @@
 #include <stddef.h>
 #include <driver/i2s_common.h>
 #include <driver/i2s_std.h>
-#include <hal/i2s_types.h>
+
 
 static const char *TAG = "mic";
 
 static void i2s_read_task(void *args);
 
-//I2S connection to the mic
-static i2s_chan_handle_t chan;
-//Two audio buffers, one will be filled, if it's full the other one gets filled, if it is full the first buffer gets overwritten agagin
-uint8_t* aud_buf[2];
-//That is the audio buf index that is currently been written to
-uint8_t current_aud_buf = 0;
-TaskHandle_t i2s_task;
 
-void (*_audio_buffer_ready)(void*);
-TaskHandle_t process_audio_buf_task;
-bool done_processing_audio_buf = true;
+/**
+ * Inits a i2s microphone
+ * @return mic_t* heap allocated struct that represents the microphone
+ */
+mic_t* mic_init() {
 
-//Init audio buffer and start i2s read
-void i2s_init(void (*audio_buffer_ready)(void*)) {
-    _audio_buffer_ready = audio_buffer_ready;
+    //Create the mic_t struct
+    mic_t* mic = malloc(sizeof(mic_t));
+    if (mic == nullptr)
+        ESP_LOGE(TAG, "Can't alloc mic_t buf");
+    memset(mic, 0, sizeof(mic_t));
 
-
-    //Alloc both audio buffers and fill them with a patter, so its visible (in gdb) if no audio data has been written to them
-    for (int8_t i = 0; i<2; i++) {
-        aud_buf[i] = malloc(M_SINGLE_BUF_SIZE);
-
-        if (aud_buf[i] == NULL) {
-            ESP_LOGE(TAG, "Buf == 0: i %d can't alloc audio buf", i);
-            ESP_ERROR_CHECK(1);
-        }
-
-        //Write 5678567... to the buffer
-        for (uint32_t c = 0; c<M_SINGLE_BUF_SIZE; c++) {
-            switch (c%4) {
-                case 0:
-                    aud_buf[i][c] = 5;
-                    break;
-                case 1:
-                    aud_buf[i][c] = 6;
-                    break;
-                case 2:
-                    aud_buf[i][c] = 7;
-                    break;
-                case 3:
-                    aud_buf[i][c] = 8;
-                    break;
-                default:
-                    aud_buf[i][c] = 9;
-                    break;
-            }
-        }
-    }
+    //Allocate a buf for recorded audio with max size M_SINGLE_BUF_SIZE, and length in seconds M_TIME_SEC
+    mic->aud_buf = malloc(M_SINGLE_BUF_SIZE);
+    if (mic->aud_buf == nullptr)
+        ESP_LOGE(TAG, "Can't alloc mic->aud_buf");
 
     //Init the i2s connection
-    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO,I2S_ROLE_MASTER);
-    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, NULL, &chan));
+    const i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO,I2S_ROLE_MASTER);
+    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, nullptr, &mic->chan));
     i2s_std_config_t std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(M_SAMPLE_RATE),
         .slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(
@@ -88,32 +58,79 @@ void i2s_init(void (*audio_buffer_ready)(void*)) {
 
     std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_384;
 
-    ESP_ERROR_CHECK(i2s_channel_init_std_mode(chan, &std_cfg));
+    //Init the is2 channel
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(mic->chan, &std_cfg));
 
     //Start the task that reads the mic/writes the buffers
-    xTaskCreate(i2s_read_task, "i2s_read_task", 8192, NULL, 5, &i2s_task);
+    xTaskCreate(i2s_read_task, "i2s_read_task", 8192, mic, 5, &mic->i2s_task);
+
+    return mic;
 }
 
-//Writes to the audio buffer
-//In one buffer is full, switch to the other
+/**
+ * Signals the i2s task to start recording audio in to mic_t.aud_buf
+ * @param mic init mic that is used for signaling the i2s_read_task to start recording
+ */
+bool mic_start_recording(mic_t* mic) {
+    //Send an error if we're already recording
+    if (mic->i2s_task_currently_recording) {
+        ESP_LOGE(TAG, "Tried to start audio recording while another recording was still in process");
+        return false;
+    }
+    //Reset the audio buf size/write prt
+    mic->aud_buf_size = 0;
+    //Signal the i2s_read_task to start recording
+    mic->i2s_task_currently_recording = true;
+    return true;
+}
+
+/**
+ * Stop recording and return a ptr to the audio buf
+ * @param mic mic that was init and mic_start_recording has been called
+ * @return aud_buf_info_t containing a ptr to the audio buf and its size,
+ * SAME AUDIO BUF WILL BE OVERWRITTEN ON mic_start_recording
+ */
+aud_buf_info_t mic_stop_recording(mic_t* mic) {
+    //Signal the i2s task to stop
+    mic->i2s_task_currently_recording = false;
+    //Wait for the i2s task to stop
+    while (!mic->i2s_task_currently_resting)
+        vTaskDelay(10);
+    const aud_buf_info_t ret = {.aud_buf = mic->aud_buf, .aud_buf_size = mic->aud_buf_size};
+    return ret;
+}
+
+/**
+ * If mic->currently_recording records audio and writes it to mic_t.aud_buf
+ * If false, this task will just wait
+ * @param args mic_t ptr
+ */
 static void i2s_read_task(void *args) {
+    mic_t* mic = args;
     printf("i2s_read_task started\n");
 
     //Enable i2s channel
-    ESP_ERROR_CHECK(i2s_channel_enable(chan));
+    ESP_ERROR_CHECK(i2s_channel_enable(mic->chan));
 
-    //First one sec of audio data gets read into this buffer, than it gets copied to the "real" audio buffers
+    //First one sec of audio data gets read into this buffer, than it gets copied to the "real" mic_t.aud_buf audio buffers
     char* buf = malloc(M_TMP_BUF_SIZE);
 
-    //This points to the position in the "real" audio buffer we're currently writing
-    size_t aud_buf_wp = 0;
-
     while (1) {
+
+        //If we're currently not recording -> just sleep
+        if (!mic->i2s_task_currently_recording) {
+            mic->i2s_task_currently_resting = true;
+            vTaskDelay(100 / portTICK_PERIOD_MS);
+            continue;
+        }
+
+        //Signal that we're currently recording audio and aren't sleeping
+        mic->i2s_task_currently_resting = false;
 
         //The size in bytes that got read from the i2s connection
         size_t n;
         //Read from the i2s chan into buf, 1s of audio gets read, so timeout is 1.2s
-        if (i2s_channel_read(chan, buf, M_TMP_BUF_SIZE, &n, 1200) == ESP_OK) {
+        if (i2s_channel_read(mic->chan, buf, M_TMP_BUF_SIZE, &n, 1200) == ESP_OK) {
             //We requested M_TMP_BUF_SIZE bytes, when a different amount got read this is an error
             if (n != M_TMP_BUF_SIZE)
                 ESP_LOGI(TAG, "Error: read wrong num of bytes");
@@ -128,19 +145,12 @@ static void i2s_read_task(void *args) {
                     //We've one sample from the left and one from the right channel, so 6Bytes in total
                     //Index 0,1,2 are valid (first channel), 3,4,5 aren't (second, non-existing channel)
                     //So read only if index of mod 6 <= 2
-                    if (c%6 <= 2 && aud_buf_wp < M_SINGLE_BUF_SIZE) {
+                    if (c%6 <= 2 && mic->aud_buf_size < M_SINGLE_BUF_SIZE) {
                         //We're writing in the current audio buf
-                        aud_buf[current_aud_buf][aud_buf_wp++] = buf[c];
-                    } else if (aud_buf_wp >= M_SINGLE_BUF_SIZE) {
-                        //If the current audio buf is full, switch buffers
-                        current_aud_buf = current_aud_buf ? 0 : 1;
-                        aud_buf_wp = 0;
-                        //
-                        if (!done_processing_audio_buf) {
-                            ESP_LOGI(TAG, "Error: Next audio buf is ready but previous has not been processed");
-                        }
-                        done_processing_audio_buf = false;
-                        xTaskCreate(_audio_buffer_ready, "process_aud_buf", 4096, &done_processing_audio_buf, 5, &process_audio_buf_task);
+                        mic->aud_buf[mic->aud_buf_size++] = buf[c];
+                    } else if (mic->aud_buf_size >= M_SINGLE_BUF_SIZE) {
+                        //If the current audio buf is full, stop recording
+                        mic->i2s_task_currently_recording = false;
                     } else if (buf[c] != 0) {
                         //If there is a byte that is != 0 in one of the bytes we're skipped because they belong to the non-existing channel
                         //we did something wrong and probably skipped the wrong bytes
@@ -152,7 +162,7 @@ static void i2s_read_task(void *args) {
 
             }
         } else
-            printf("Read Task: i2s read failed\n");
+            ESP_LOGE(TAG, "Read Task: i2s read failed\n");
         //We've to have a small wait (10 ticks) in this case, to give the rtos an option to schedule
         vTaskDelay(10);
     }
