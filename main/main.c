@@ -10,9 +10,13 @@
 #include "esp_log.h"
 #include "sdkconfig.h"
 
+#include "esp_vfs.h"
+#include "esp_vfs_fat.h"
+
 
 #include "mic.h"
 #include "wifi.h"
+#include "http/http.h"
 
 ///home/as/tools/esp-idf/v6.0.1/esp-idf/export.sh
 
@@ -27,27 +31,33 @@ void app_main(void) {
 
 
 
+
+
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-    init_wifi();
-    start_webserver();
-
     ESP_ERROR_CHECK(mel_spectrogram_init());
 
+    init_wifi();
+    mic_t* mic = mic_init();
+    start_webserver(mic);
+
+    /*
     mel_buf = malloc(sizeof(float) * MEL_NUM_FILTERS *  mel_spectrogram_num_frames(M_SINGLE_BUF_SIZE));
     if (!mel_buf)
         ESP_LOGE(TAG, "Can't alloc mel buf");
 
     i2s_init(process_aud_buf);
+*/
 
 
-    for (;;)
+    while(1)
         vTaskDelay(500 / portTICK_PERIOD_MS);
 
 }
 
+/*
 void process_aud_buf(void *args) {
     bool *done_processing = args;
 
@@ -78,4 +88,4 @@ void process_aud_buf(void *args) {
 
     *done_processing = true;
     vTaskDelete(nullptr);
-}
+}*/
