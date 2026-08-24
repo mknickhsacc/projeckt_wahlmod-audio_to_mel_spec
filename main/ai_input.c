@@ -30,6 +30,7 @@ static void stop_aud_and_process_mel(void* arg) {
     //Stop audio recording
     const aud_buf_info_t aud = mic_stop_recording(ai_in->mic);
     ai_in->aud_buf = ai_in->mic->aud_buf;
+    ai_in->aud_buf_size = ai_in->mic->aud_buf_size;
 
     //Create mel spectrogram
     const esp_err_t err = mel_spectrogram_compute(aud.aud_buf, aud.aud_buf_size, ai_in->mel_spec, &ai_in->mel_num_of_frames);
@@ -45,7 +46,7 @@ static void stop_aud_and_process_mel(void* arg) {
 
 ///Just calls stop_aud_and_process_mel in a new task
 void stop_recording(void (*finished_processing_handler)(struct ai_input_s*)) {
-    xTaskCreate(stop_aud_and_process_mel, "process_mel", 8192, finished_processing_handler, 5, &ai_in->process_mel_task);
+    xTaskCreate(stop_aud_and_process_mel, "process_mel", 2048, finished_processing_handler, 5, &ai_in->process_mel_task);
 }
 
 /**
