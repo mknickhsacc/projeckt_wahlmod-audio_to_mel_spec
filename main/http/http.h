@@ -6,7 +6,7 @@
 #define BLINK_HTTP_H
 
 #include <esp_http_server.h>
-#include "mic.h"
+#include "../mic.h"
 
 httpd_handle_t start_webserver(mic_t* mic);
 
