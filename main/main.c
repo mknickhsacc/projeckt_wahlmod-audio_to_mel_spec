@@ -41,7 +41,7 @@ void app_main(void) {
 
     init_wifi();
     mic_t* mic = mic_init();
-    start_webserver(mic);
+    start_webserver();
 
     /*
     mel_buf = malloc(sizeof(float) * MEL_NUM_FILTERS *  mel_spectrogram_num_frames(M_SINGLE_BUF_SIZE));

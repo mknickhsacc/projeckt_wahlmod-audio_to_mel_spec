@@ -12,6 +12,7 @@
 #include "../ai_input.h"
 #include "mel_spectrogram.h"
 #include "serv_file.h"
+#include "../../../../../tools/esp-idf/v6.0.1/esp-idf/components/esp_timer/include/esp_timer.h"
 
 
 /*
@@ -24,17 +25,17 @@
 
 static const char *TAG = "http";
 
-///Holds the microphone interface
-mic_t* mic = nullptr;
-///Holds the recorded audio and processed mel buf
-ai_input_t* http_ai_in = nullptr;
+static void process_mel(void* arg);
 
-///Is provided in the status endpoint as json
-typedef struct {
-    bool is_recording;
-    bool is_ready_to_download;
-} http_state_t;
-http_state_t state = {.is_recording = false, .is_ready_to_download = false};
+atomic_bool mel_ready = true;
+
+size_t upload_buf_size = 0;
+char* upload_buf = nullptr;
+
+float* mel_buff = nullptr;
+size_t mel_buff_size = 0;
+
+TaskHandle_t process_mel_task = nullptr;
 
 ///File holding the html document served on /
 http_file_t* root_file = nullptr;
@@ -44,7 +45,7 @@ static esp_err_t get_aud_buf_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "text/plain");
 
     //The audio buf is downloaded in parts, 1s each
-    size_t remaining_size = http_ai_in->aud_buf_size;
+    size_t remaining_size = upload_buf_size;
     //Iterate as long as there is some remaining size to download
     for (uint16_t c = 0; remaining_size>0; c++) {
         //On each iteration the user downloads one chunk (sample rate * sample size = 1s of audio data)
@@ -52,7 +53,7 @@ static esp_err_t get_aud_buf_handler(httpd_req_t *req) {
         //If the remaining size is smaller than one chunk, we're only downloading the remaining size
         const size_t size_to_send = (remaining_size < chunk) ? remaining_size : chunk;
         //Send one chunk of audio data to the user
-        ESP_ERROR_CHECK(httpd_resp_send_chunk(req, (char*) &http_ai_in->aud_buf[c*chunk], size_to_send));
+        ESP_ERROR_CHECK(httpd_resp_send_chunk(req, (char*) &upload_buf[c*chunk], size_to_send));
         //Subtract the send data from the remaining data
         remaining_size -= size_to_send;
     }
@@ -68,9 +69,11 @@ static esp_err_t get_aud_buf_handler(httpd_req_t *req) {
 static esp_err_t get_mel_buf_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "text/plain");
 
+    int mel_frames = mel_spectrogram_num_frames(M_SINGLE_BUF_SIZE);
+    ESP_LOGI(TAG, "Downloading mel frames: %d", mel_frames);
     //Download audio as chunks of 1s
-    for (int c = 0; c < http_ai_in->mel_num_of_frames; c++) {
-        ESP_ERROR_CHECK(httpd_resp_send_chunk(req, (char*) &http_ai_in->mel_spec[c*MEL_NUM_FILTERS], MEL_NUM_FILTERS*sizeof(float)));
+    for (int c = 0; c < mel_frames; c++) {
+        ESP_ERROR_CHECK(httpd_resp_send_chunk(req, (char*) &mel_buff[c*MEL_NUM_FILTERS], MEL_NUM_FILTERS*sizeof(float)));
     }
 
     //Close the http connection
@@ -80,65 +83,108 @@ static esp_err_t get_mel_buf_handler(httpd_req_t *req) {
     return ESP_OK;
 }
 
+esp_err_t upload_post_handler(httpd_req_t *req) {
+
+    mel_ready = false;
+
+    if(upload_buf == nullptr) {
+        //sizeof(float) * MEL_NUM_FILTERS *  mel_spectrogram_num_frames(M_SINGLE_BUF_SIZE)
+        upload_buf_size = M_SINGLE_BUF_SIZE;
+        upload_buf = malloc(upload_buf_size);
+        if(upload_buf == nullptr) {
+            ESP_LOGE(TAG, "Failed to alloc upload buf");
+            return ESP_FAIL;
+        }
+    }
+
+
+    ESP_LOGI(TAG, "Receiving file, content length: %d", req->content_len);
+
+    int received = 0;
+    int remaining_upload_size = req->content_len;
+    char* upload_buf_pos = upload_buf;
+    size_t remaining_space_in_buffer = upload_buf_size;
+
+    // Stream the data from the socket into the file in chunks
+    while (remaining_upload_size > 0) {
+        // Read from the request buffer safely
+
+        if(remaining_space_in_buffer < remaining_upload_size) {
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Upload buffer to small");
+            return ESP_FAIL;
+        }
+
+        size_t chunk_size = remaining_space_in_buffer > 1024 ? 1024 : remaining_space_in_buffer;
+        if(chunk_size > remaining_upload_size)
+            chunk_size = remaining_upload_size;
+
+        if ((received = httpd_req_recv(req, upload_buf_pos, chunk_size)) <= 0) {
+            if (received == HTTPD_SOCK_ERR_TIMEOUT) {
+                // Retry if it's just a temporary socket timeout
+                continue;
+            }
+            ESP_LOGE(TAG, "File reception failed!");
+
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive file");
+            return ESP_FAIL;
+        }
+
+        upload_buf_pos += received;
+        remaining_space_in_buffer -= received;
+        remaining_upload_size -= received;
+    }
+
+    ESP_LOGI(TAG, "File reception complete");
+
+    // Send success response
+    httpd_resp_set_status(req, "200 OK");
+    httpd_resp_sendstr(req, "File uploaded successfully!");
+
+
+    xTaskCreate(process_mel, "process_mel", 2048, NULL, 5, &process_mel_task);
+
+    return ESP_OK;
+}
+
+static void process_mel(void* arg) {
+
+    int number_of_mel_frames = 0;
+
+    if(mel_buff == nullptr) {
+        mel_buff_size = sizeof(float) * MEL_NUM_FILTERS *  mel_spectrogram_num_frames(M_SINGLE_BUF_SIZE);
+        mel_buff = malloc(mel_buff_size);
+        if(mel_buff == nullptr)
+            ESP_LOGE(TAG, "Failed to alloc mel buf");
+    }
+
+    uint64_t start_time = esp_timer_get_time();
+    //Create mel spectrogram
+    const esp_err_t err = mel_spectrogram_compute((const uint8_t*) upload_buf, upload_buf_size, mel_buff, &number_of_mel_frames);
+    uint64_t end_time = esp_timer_get_time();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "mel_spectrogram_compute failed: %s", esp_err_to_name(err));
+        return;
+    }
+    ESP_LOGI(TAG, "Mel spec generation took: %lldµs", end_time - start_time);
+    ESP_LOGI(TAG, "Mel frames: %d", number_of_mel_frames);
+
+    mel_ready = true;
+
+    vTaskDelete(nullptr);
+}
+
 ///Get the status json from state var
 static esp_err_t get_status_handler(httpd_req_t *req) {
     //1024b for the json answer, should be more than enough
     constexpr size_t buf_s = 1024;
     char res[buf_s];
     //Format the answer as json and print to the stack buf
-    snprintf(res, buf_s, ""
-                        "{\n"
-                        "\t\"is_recording\": %s,\n"
-                        "\t\"is_ready_to_download\": %s,\n"
-                        "\t\"frames\": %d,\n"
-                        "\t\"filters\": %d\n"
-                        "}\n",
-                        state.is_recording ? "true" : "false",
-                        state.is_ready_to_download ? "true" : "false",
-                        //The http_ai_in result may be unset by now, in this case print 0
-                        http_ai_in ? http_ai_in->mel_num_of_frames : 0,
-                        http_ai_in ? MEL_NUM_FILTERS : 0);
+    snprintf(res, buf_s, "%s\n", mel_ready ? "true" : "false");
     ESP_ERROR_CHECK(httpd_resp_set_hdr(req, "Connection", "close"));
     ESP_ERROR_CHECK(httpd_resp_send(req, res, HTTPD_RESP_USE_STRLEN));
     return ESP_OK;
 }
 
-///Endpoint to start the audio recording
-static esp_err_t get_start_record_handler(httpd_req_t *req) {
-    //Use the ai_input sys to start the recording
-    http_ai_in = record_ai_input(mic);
-    //Set the state presented in the /state endpoint
-    state.is_recording = true;
-    state.is_ready_to_download = false;
-    ESP_ERROR_CHECK(httpd_resp_set_hdr(req, "Connection", "close"));
-    ESP_ERROR_CHECK(httpd_resp_send(req, "ok", HTTPD_RESP_USE_STRLEN));
-    return ESP_OK;
-}
-
-///This handler is called when the audio recording is stopped
-///and the audio buf has been processed to a mel spectrum
-static void done_processing_handler(ai_input_t* res) {
-    state.is_recording = false;
-    state.is_ready_to_download = true;
-}
-
-///Stops the recording and starts processing the audio buf to a mel spec
-static esp_err_t get_stop_record_handler(httpd_req_t *req) {
-    if(http_ai_in == nullptr) {
-        httpd_resp_send(req, "err", HTTPD_RESP_USE_STRLEN);
-        ESP_LOGE(TAG, "Called get_stop_record_handler when http_ai_in == nullptr");
-        return ESP_FAIL;
-    }
-
-    state.is_recording = false;
-    state.is_ready_to_download = false;
-    //Stop the recording and pass a callback to signal that
-    //the processing is done and the mel spec can be downloaded using the /status page
-    http_ai_in->stop_recording(done_processing_handler);
-    ESP_ERROR_CHECK(httpd_resp_set_hdr(req, "Connection", "close"));
-    ESP_ERROR_CHECK(httpd_resp_send(req, "ok", HTTPD_RESP_USE_STRLEN));
-    return ESP_OK;
-}
 
 ///Serve a html/js page that allows to use the other endpoints in a browser
 static esp_err_t get_root_handler(httpd_req_t *req) {
@@ -147,19 +193,7 @@ static esp_err_t get_root_handler(httpd_req_t *req) {
     return ESP_OK;
 }
 
-static const httpd_uri_t stop_record_handler = {
-    .uri       = "/stop",
-    .method    = HTTP_GET,
-    .handler   = get_stop_record_handler,
-    .user_ctx  = NULL
-};
 
-static const httpd_uri_t start_record_handler = {
-    .uri       = "/start",
-    .method    = HTTP_GET,
-    .handler   = get_start_record_handler,
-    .user_ctx  = NULL
-};
 
 static const httpd_uri_t status_handler = {
     .uri       = "/status",
@@ -173,6 +207,13 @@ static const httpd_uri_t aud_buf_handler = {
     .method    = HTTP_GET,
     .handler   = get_aud_buf_handler,
     .user_ctx  = NULL
+};
+
+static const httpd_uri_t upload_handler = {
+    .uri = "/upload",
+    .method = HTTP_POST,
+    .handler = upload_post_handler,
+    .user_ctx = NULL
 };
 
 static const httpd_uri_t mel_buf_handler = {
@@ -190,8 +231,7 @@ static const httpd_uri_t root_handler = {
 };
 
 ///Starts the web server and register the urls to their handlers
-httpd_handle_t start_webserver(mic_t* _mic){
-    mic = _mic;
+httpd_handle_t start_webserver(){
 
     ///Load the html file for /
     mount();
@@ -209,11 +249,10 @@ httpd_handle_t start_webserver(mic_t* _mic){
     if (httpd_start(&server, &config) == ESP_OK) {
         ESP_LOGI(TAG, "Server ok, registering the URI handlers...");
         httpd_register_uri_handler(server, &root_handler);
-        httpd_register_uri_handler(server, &aud_buf_handler);
         httpd_register_uri_handler(server, &mel_buf_handler);
         httpd_register_uri_handler(server, &status_handler);
-        httpd_register_uri_handler(server, &start_record_handler);
-        httpd_register_uri_handler(server, &stop_record_handler);
+        httpd_register_uri_handler(server, &upload_handler);
+        httpd_register_uri_handler(server, &aud_buf_handler);
         return server;
     }
     ESP_LOGI(TAG, "Error starting server");

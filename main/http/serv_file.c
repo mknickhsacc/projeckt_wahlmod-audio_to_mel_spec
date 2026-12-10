@@ -70,7 +70,7 @@ http_file_t* init_file(const char* path) {
     //Read to file to the buffer
     FILE* f = fopen(path, "r");
     if(fread(res->file, 1, res->len, f) != res->len)
-        ESP_LOGE(TAG, "Reading file: %s, failed %u:%u", path, a, res->len);
+        ESP_LOGE(TAG, "Reading file: %s, failed %u:%u", path, 1, res->len);
     fclose(f);
 
     return res;

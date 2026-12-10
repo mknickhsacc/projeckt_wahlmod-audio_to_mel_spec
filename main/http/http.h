@@ -8,6 +8,6 @@
 #include <esp_http_server.h>
 #include "../mic.h"
 
-httpd_handle_t start_webserver(mic_t* mic);
+httpd_handle_t start_webserver();
 
 #endif //BLINK_HTTP_H

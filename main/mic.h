@@ -20,7 +20,7 @@
 //Size of one audio sample in bytes
 #define M_SAMPLE_SIZE (I2S_DATA_BIT_WIDTH_24BIT / 8)
 //The size of one audio buffer in seconds
-#define M_TIME_SEC 10
+#define M_TIME_SEC 2
 //The size of one audio buffer
 #define M_SINGLE_BUF_SIZE (M_SAMPLE_RATE * M_SAMPLE_SIZE * M_TIME_SEC)
 //This is the size of the temp audio buf, this buf is used to receive data from i2s and then write it to the "real" buf
